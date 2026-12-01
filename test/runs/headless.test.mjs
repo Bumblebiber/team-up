@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { atomicWriteText, createRun as createRunRecord, mailboxDir } from "../../src/runs/runs.mjs";
-import { descendantPids, signalWorker } from "../../src/runs/headless.mjs";
+import { descendantPids, signalWorker, wasKilledByEarlyoom } from "../../src/runs/headless.mjs";
 
 const HEADLESS = fileURLToPath(new URL("../../src/runs/headless.mjs", import.meta.url));
 
@@ -36,7 +36,7 @@ function createRun({ result_protocol } = {}) {
   });
 }
 
-function runHeadless(runId, { cli = "codex", code = "process.exit(0)", args = [] } = {}) {
+function runHeadless(runId, { cli = "codex", code = "process.exit(0)", args = [], env = {} } = {}) {
   return spawnSync(process.execPath, [
     HEADLESS,
     runId,
@@ -48,7 +48,7 @@ function runHeadless(runId, { cli = "codex", code = "process.exit(0)", args = []
     ...args,
   ], {
     encoding: "utf8",
-    env: { ...process.env, TEAM_UP_RUNS: process.env.TEAM_UP_RUNS },
+    env: { ...process.env, TEAM_UP_RUNS: process.env.TEAM_UP_RUNS, ...env },
     maxBuffer: 1024 * 1024,
   });
 }
@@ -95,6 +95,39 @@ test("timeout signaling targets detached worker process group", () => {
   });
   assert.deepEqual(calls, [[-123, "SIGTERM"]]);
 });
+
+test("earlyoom journal match requires exact worker PID and SIGTERM", () => {
+  const since = "2026-12-01T22:00:00.000Z";
+  const log = "earlyoom: sending SIGTERM to process 4111285 codex";
+  const options = { signal: "SIGTERM", pid: 4111285, since, platform: "linux", journal: () => log };
+  assert.equal(wasKilledByEarlyoom(options), true);
+  assert.equal(wasKilledByEarlyoom({ ...options, pid: 411128 }), false);
+  assert.equal(wasKilledByEarlyoom({ ...options, signal: "SIGKILL" }), false);
+  assert.equal(wasKilledByEarlyoom({ ...options, platform: "darwin" }), false);
+});
+
+test("headless reports earlyoom when its journal names the worker PID", { skip: process.platform !== "linux" }, withTempRuns(async (dir) => {
+  const state = createRun();
+  const binDir = path.join(dir, "fake-bin");
+  const pidFile = path.join(dir, "worker.pid");
+  fs.mkdirSync(binDir);
+  const journalctl = path.join(binDir, "journalctl");
+  fs.writeFileSync(journalctl, `#!/bin/sh\nprintf 'earlyoom: sending SIGTERM to process %s codex\\n' "$(cat "$HEADLESS_TEST_PID_FILE")"\n`);
+  fs.chmodSync(journalctl, 0o755);
+
+  const code = `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); process.kill(process.pid, "SIGTERM");`;
+  const result = runHeadless(state.runId, {
+    code,
+    env: {
+      HEADLESS_TEST_PID_FILE: pidFile,
+      PATH: `${binDir}${path.delimiter}${process.env.PATH || ""}`,
+    },
+  });
+
+  assert.equal(result.status, 1);
+  assert.equal(mailboxText(state.runId, "STATUS").trim(), "failed");
+  assert.match(mailboxText(state.runId, "FAILURE.md"), /worker killed by earlyoom \(low memory; SIGTERM\)/);
+}));
 
 test("headless leaves an already terminal mailbox untouched", withTempRuns(async () => {
   const state = createRun();
