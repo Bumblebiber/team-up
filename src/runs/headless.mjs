@@ -11,6 +11,7 @@ import { atomicWriteText, loadState, mailboxDir, setWorkerMailboxStatus } from "
 // ponytail: keep a long task inside one worker session while bounding orphaned runs.
 export const HEADLESS_TIMEOUT_MS = 4 * 60 * 60 * 1000;
 const KILL_GRACE_MS = 10 * 1000;
+const EARLYOOM_JOURNAL_TIMEOUT_MS = 2_000;
 
 function readMaybe(filePath) {
   try {
@@ -71,6 +72,36 @@ export function descendantPids(root, { ps = () => execFileSync("ps", ["-e", "-o"
   return found;
 }
 
+/** Return true only when earlyoom's journal names this worker PID as a SIGTERM target. */
+export function wasKilledByEarlyoom({ signal, pid, since, platform = process.platform, journal } = {}) {
+  if (platform !== "linux" || signal !== "SIGTERM" || !Number.isSafeInteger(pid) || pid <= 0 || !since) {
+    return false;
+  }
+
+  try {
+    const text = journal
+      ? journal(since)
+      : execFileSync("journalctl", [
+        "--unit=earlyoom",
+        "--since", since,
+        "--no-pager",
+        "--output=cat",
+      ], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: EARLYOOM_JOURNAL_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+      });
+    return String(text).split(/\r?\n/).some((line) => {
+      const match = /\bsending SIGTERM to process\s+(\d+)\b/i.exec(line);
+      return match?.[1] === String(pid);
+    });
+  } catch {
+    // Missing journalctl, restricted journal access, and timeouts are not evidence.
+    return false;
+  }
+}
+
 /**
  * SIGTERM the worker's group and every descendant, then SIGKILL what is left
  * after the grace. Always SIGTERM: agy ignores SIGHUP, which is what a killed
@@ -121,7 +152,7 @@ function agyFailureReason(result) {
   return null;
 }
 
-function finalize({ runId, cli, mailbox, code, signal, cursorResult, agyResult, timedOut, childError }) {
+function finalize({ runId, cli, mailbox, code, signal, childPid, startedAt, cursorResult, agyResult, timedOut, childError }) {
   const statusPath = path.join(mailbox, "STATUS");
   const status = (readMaybe(statusPath) || "").trim();
   const finalMessage = finalMessageFor(cli, mailbox, cursorResult, agyResult);
@@ -173,7 +204,9 @@ function finalize({ runId, cli, mailbox, code, signal, cursorResult, agyResult, 
 
   let reason;
   if (childError) reason = `worker failed to start: ${childError.message}`;
-  else if (signal) reason = `worker exited on signal ${signal}`;
+  else if (signal === "SIGTERM" && wasKilledByEarlyoom({ signal, pid: childPid, since: startedAt })) {
+    reason = "worker killed by earlyoom (low memory; SIGTERM)";
+  } else if (signal) reason = `worker exited on signal ${signal}`;
   else reason = `worker exited with code ${code}`;
   setWorkerMailboxStatus(runId, "failed", { reason: makeFailureText(mailbox, reason) });
 }
@@ -226,6 +259,7 @@ async function main() {
     for (const line of lines) inspectLine(line.trim());
   };
 
+  const startedAt = new Date().toISOString();
   const child = spawn(argv[0], argv.slice(1), {
     stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32",
@@ -276,7 +310,7 @@ async function main() {
   process.off("SIGTERM", onSigterm);
   process.off("SIGHUP", onSighup);
 
-  if (!externalSignal) finalize({ runId, cli, mailbox, code, signal, cursorResult, agyResult, timedOut, childError });
+  if (!externalSignal) finalize({ runId, cli, mailbox, code, signal, childPid: child.pid, startedAt, cursorResult, agyResult, timedOut, childError });
   process.exitCode = code ?? (signal ? 1 : 0);
 }
 
